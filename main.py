@@ -184,7 +184,7 @@ def help_text() -> str:
         "• Выбрать город — задать город для прогноза\n"
         "• Обновить погоду — повторно запросить текущую погоду\n"
         "• Прогноз на 3 дня — прогноз для выбранного города\n\n"
-        "Также можно отправить команду /weather Ташкент.\n"
+        "Также доступны команды /weather Ташкент и /chatid (ID чата для утренней автоотправки).\n"
         "Координаты Кушкупира: © OpenStreetMap contributors."
     )
 
@@ -200,6 +200,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(help_text(), reply_markup=main_keyboard())
+
+
+async def chat_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_message is None or update.effective_chat is None:
+        return
+    await update.effective_message.reply_text(
+        f"ID этого чата: {update.effective_chat.id}",
+        reply_markup=main_keyboard(),
+    )
 
 
 async def weather(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -262,6 +271,7 @@ def main() -> None:
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("chatid", chat_id_command))
     app.add_handler(CommandHandler("weather", weather))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 

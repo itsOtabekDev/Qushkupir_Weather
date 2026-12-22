@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, Mock, patch
 
 import main
+import send_morning_weather
 
 
 class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
@@ -131,6 +132,20 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
             reply_markup=main.main_keyboard(),
         )
 
+    async def test_chat_id_command_shows_effective_chat_id(self) -> None:
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_message=message,
+            effective_chat=SimpleNamespace(id=123456),
+        )
+
+        await main.chat_id_command(update, SimpleNamespace())
+
+        message.reply_text.assert_awaited_once_with(
+            "ID этого чата: 123456",
+            reply_markup=main.main_keyboard(),
+        )
+
     def test_forecast_formats_three_days_using_mocked_responses(self) -> None:
         forecast = {
             "location": {"name": "Ташкент"},
@@ -247,6 +262,20 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
             with patch("main.asyncio.to_thread", new=AsyncMock(side_effect=error)):
                 await send_result(message, "Кушкупир")
             self.assertIn("лимит WeatherAPI", message.reply_text.await_args.args[0])
+
+    async def test_morning_weather_is_sent_to_the_configured_chat(self) -> None:
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch(
+            "send_morning_weather.asyncio.to_thread",
+            new=AsyncMock(return_value="🌦 Погода в Кушкупир"),
+        ) as get_weather:
+            await send_morning_weather.send_morning_message(bot, "123456", "Кушкупир")
+
+        get_weather.assert_awaited_once_with(send_morning_weather.get_weather, "Кушкупир")
+        bot.send_message.assert_awaited_once_with(
+            chat_id="123456",
+            text="☀️ Доброе утро!\n\n🌦 Погода в Кушкупир",
+        )
 
 
 if __name__ == "__main__":
