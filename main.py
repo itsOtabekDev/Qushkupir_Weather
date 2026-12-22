@@ -6,12 +6,15 @@ import re
 import time
 from datetime import datetime
 from functools import lru_cache
+from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from telegram import Message, ReplyKeyboardMarkup, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+import subscriber_store
 
 
 LOGGER = logging.getLogger(__name__)
@@ -184,7 +187,7 @@ def help_text() -> str:
         "• Выбрать город — задать город для прогноза\n"
         "• Обновить погоду — повторно запросить текущую погоду\n"
         "• Прогноз на 3 дня — прогноз для выбранного города\n\n"
-        "Также доступны команды /weather Ташкент и /chatid (ID чата для утренней автоотправки).\n"
+        "Команды: /weather Ташкент — погода в другом городе, /stop — отключить рассылку.\n"
         "Координаты Кушкупира: © OpenStreetMap contributors."
     )
 
@@ -192,8 +195,23 @@ def help_text() -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.setdefault("city", DEFAULT_CITY)
     context.user_data["awaiting_city"] = False
-    await update.message.reply_text(
-        "Привет! Я бот прогноза погоды. Выберите действие:",
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return
+    if chat.type != "private":
+        await message.reply_text("Отправьте /start в личном чате с ботом.")
+        return
+    if not await update_subscriber_store(
+        message,
+        subscriber_store.subscribe,
+        chat.id,
+        failure_message="Не удалось включить рассылку. Попробуйте отправить /start ещё раз.",
+    ):
+        return
+    await message.reply_text(
+        "Привет! Вы подписаны на погоду каждый день в 08:00 и 12:00 "
+        "по времени Узбекистана. Для отмены отправьте /stop.",
         reply_markup=main_keyboard(),
     )
 
@@ -202,13 +220,38 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(help_text(), reply_markup=main_keyboard())
 
 
-async def chat_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_message is None or update.effective_chat is None:
+async def stop_morning_weather(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
         return
-    await update.effective_message.reply_text(
-        f"ID этого чата: {update.effective_chat.id}",
+    if not await update_subscriber_store(
+        message,
+        subscriber_store.unsubscribe,
+        chat.id,
+        failure_message="Не удалось отменить рассылку. Попробуйте ещё раз позже.",
+    ):
+        return
+    await message.reply_text(
+        "Утренняя и дневная рассылка отключена. Чтобы включить её снова, отправьте /start.",
         reply_markup=main_keyboard(),
     )
+
+
+async def update_subscriber_store(
+    message: Message,
+    operation: Callable[..., None],
+    *args: object,
+    failure_message: str,
+) -> bool:
+    try:
+        await asyncio.to_thread(operation, *args)
+    except (subscriber_store.SubscriberStoreError, json.JSONDecodeError, UnicodeDecodeError) as error:
+        status = error.http_status if isinstance(error, subscriber_store.SubscriberStoreError) else None
+        LOGGER.warning("Subscriber store request failed (status=%s)", status)
+        await message.reply_text(failure_message, reply_markup=main_keyboard())
+        return False
+    return True
 
 
 async def weather(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -222,6 +265,15 @@ async def weather(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     context.user_data["city"] = city
     context.user_data["awaiting_city"] = False
+    if update.effective_chat is not None:
+        if update.message is not None:
+            await update_subscriber_store(
+                update.message,
+                subscriber_store.update_city,
+                update.effective_chat.id,
+                city,
+                failure_message="Не удалось обновить город для рассылки.",
+            )
     await send_weather(update.message, city)
 
 
@@ -254,6 +306,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif awaiting_city:
         selected_city = text
         context.user_data["city"] = selected_city
+        if update.effective_chat is not None:
+            await update_subscriber_store(
+                message,
+                subscriber_store.update_city,
+                update.effective_chat.id,
+                selected_city,
+                failure_message="Не удалось обновить город для рассылки.",
+            )
         await send_weather(message, selected_city)
     else:
         await message.reply_text(
@@ -268,10 +328,12 @@ def main() -> None:
         raise SystemExit("Переменная окружения TELEGRAM_BOT_TOKEN не задана.")
     if not os.environ.get("WEATHER_API_KEY"):
         raise SystemExit("Переменная окружения WEATHER_API_KEY не задана.")
+    if not os.environ.get("SUPABASE_URL") or not os.environ.get("SUPABASE_SERVICE_ROLE_KEY"):
+        raise SystemExit("Задайте SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY.")
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("chatid", chat_id_command))
+    app.add_handler(CommandHandler("stop", stop_morning_weather))
     app.add_handler(CommandHandler("weather", weather))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
