@@ -3,12 +3,18 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from unittest.mock import AsyncMock, Mock, patch
 
 import main
 
 
 class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        main.get_place.cache_clear()
+        main._get_weather.cache_clear()
+        main._get_forecast.cache_clear()
+
     def test_main_uses_polling_outside_render(self) -> None:
         builder = Mock()
         application = Mock()
@@ -161,6 +167,33 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Погода в Кушкупир", result)
         self.assertIn("41.533715", open_url.call_args.args[0])
         self.assertIn("60.351907", open_url.call_args.args[0])
+
+    def test_weather_is_cached_for_ten_minutes(self) -> None:
+        current = {
+            "current": {
+                "temperature_2m": 10,
+                "relative_humidity_2m": 60,
+                "apparent_temperature": 9,
+                "wind_speed_10m": 5,
+                "weather_code": 0,
+            }
+        }
+        response = io.BytesIO(json.dumps(current).encode("utf-8"))
+        with patch("main.time.time", return_value=1800):
+            with patch("main.urlopen", return_value=response) as open_url:
+                first = main.get_weather("Кушкупир")
+                second = main.get_weather("Кушкупир")
+
+        self.assertEqual(first, second)
+        open_url.assert_called_once()
+
+    async def test_rate_limit_returns_a_friendly_message(self) -> None:
+        for send_result in (main.send_weather, main.send_forecast):
+            message = SimpleNamespace(reply_text=AsyncMock())
+            error = HTTPError("https://api.open-meteo.com", 429, "Too Many Requests", {}, None)
+            with patch("main.asyncio.to_thread", new=AsyncMock(side_effect=error)):
+                await send_result(message, "Кушкупир")
+            self.assertIn("ограничил запросы", message.reply_text.await_args.args[0])
 
 
 if __name__ == "__main__":

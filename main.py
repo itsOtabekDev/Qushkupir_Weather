@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import re
+import time
+from functools import lru_cache
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -51,6 +53,7 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=128)
 def get_place(city: str) -> dict[str, Any] | None:
     normalized_city = city.casefold()
     for apostrophe in ("'", "ʻ", "ʼ", "’"):
@@ -77,6 +80,11 @@ def get_place(city: str) -> dict[str, Any] | None:
 
 
 def get_weather(city: str) -> str:
+    return _get_weather(city, int(time.time() // 600))
+
+
+@lru_cache(maxsize=128)
+def _get_weather(city: str, _cache_bucket: int) -> str:
     place = get_place(city)
     if not place:
         return f"Не нашёл город «{city}». Проверьте название."
@@ -102,6 +110,11 @@ def get_weather(city: str) -> str:
 
 
 def get_forecast(city: str) -> str:
+    return _get_forecast(city, int(time.time() // 1800))
+
+
+@lru_cache(maxsize=128)
+def _get_forecast(city: str, _cache_bucket: int) -> str:
     place = get_place(city)
     if not place:
         return f"Не нашёл город «{city}». Проверьте название."
@@ -134,6 +147,13 @@ def get_forecast(city: str) -> str:
 async def send_weather(message: Message, city: str) -> None:
     try:
         result = await asyncio.to_thread(get_weather, city)
+    except HTTPError as error:
+        if error.code == 429:
+            LOGGER.warning("Weather API rate limit reached for city %s", city)
+            result = "Сервис погоды временно ограничил запросы. Подождите немного и попробуйте снова."
+        else:
+            LOGGER.exception("Не удалось получить погоду для города %s", city)
+            result = "Не удалось получить погоду. Попробуйте позже."
     except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError):
         LOGGER.exception("Не удалось получить погоду для города %s", city)
         result = "Не удалось получить погоду. Попробуйте позже."
@@ -143,6 +163,13 @@ async def send_weather(message: Message, city: str) -> None:
 async def send_forecast(message: Message, city: str) -> None:
     try:
         result = await asyncio.to_thread(get_forecast, city)
+    except HTTPError as error:
+        if error.code == 429:
+            LOGGER.warning("Weather API rate limit reached for city %s", city)
+            result = "Сервис погоды временно ограничил запросы. Подождите немного и попробуйте снова."
+        else:
+            LOGGER.exception("Не удалось получить прогноз для города %s", city)
+            result = "Не удалось получить прогноз. Попробуйте позже."
     except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError):
         LOGGER.exception("Не удалось получить прогноз для города %s", city)
         result = "Не удалось получить прогноз. Попробуйте позже."
