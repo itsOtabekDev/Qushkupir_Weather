@@ -170,8 +170,11 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
         with patch("main.urlopen", return_value=response) as open_url:
             result = main.get_forecast("Ташкент")
 
-        self.assertIn("Прогноз на 3 дня для Ташкент", result)
-        self.assertIn("2026-12-24: Небольшой дождь, 1–6°C, осадки: 40%", result)
+        self.assertIn("📅 Прогноз на 3 дня · Ташкент", result)
+        self.assertIn(
+            "📆 24.12.2026\n  ☁️ Небольшой дождь\n  🌡 1–6 °C · 💧 Осадки: 40%",
+            result,
+        )
         params = parse_qs(urlparse(open_url.call_args.args[0]).query)
         self.assertEqual(params["days"], ["3"])
         self.assertEqual(params["q"], ["Ташкент"])
@@ -184,7 +187,7 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
 
     def test_weather_for_qoshkopir_uses_its_coordinates(self) -> None:
         current = {
-            "location": {"name": "Qoshkopir"},
+            "location": {"name": "Qoshkopir", "localtime": "2026-12-23 01:00"},
             "current": {
                 "temp_c": 10,
                 "humidity": 60,
@@ -198,13 +201,15 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
             result = main.get_weather("Ургенч, район Кушкупир")
 
         self.assertIn("Погода в Кушкупир", result)
+        self.assertIn("📅 23.12.2026 · 01:00 (местное время)", result)
+        self.assertIn("🌡 Температура: 10 °C", result)
         params = parse_qs(urlparse(open_url.call_args.args[0]).query)
         self.assertEqual(params["q"], ["41.533715,60.351907"])
         self.assertEqual(params["key"], ["test-weather-key"])
 
     def test_weather_is_cached_for_ten_minutes(self) -> None:
         current = {
-            "location": {"name": "Кушкупир"},
+            "location": {"name": "Кушкупир", "localtime": "2026-12-23 01:00"},
             "current": {
                 "temp_c": 10,
                 "humidity": 60,

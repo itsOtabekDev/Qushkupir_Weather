@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from functools import lru_cache
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -93,15 +94,18 @@ def get_weather(city: str) -> str:
 @lru_cache(maxsize=128)
 def _get_weather(city: str, _cache_bucket: int) -> str:
     data = request_weather_api("current", city)
-    location = location_display_name(city, data["location"]["name"])
+    location_data = data["location"]
+    location = location_display_name(city, location_data["name"])
+    local_time = datetime.fromisoformat(location_data["localtime"])
     current = data["current"]
     return (
-        f"Погода в {location}:\n"
-        f"{current['condition']['text']}\n"
-        f"Температура: {current['temp_c']}°C "
-        f"(ощущается как {current['feelslike_c']}°C)\n"
-        f"Влажность: {current['humidity']}%\n"
-        f"Ветер: {current['wind_kph']} км/ч"
+        f"🌦 Погода в {location}\n"
+        f"📅 {local_time:%d.%m.%Y} · {local_time:%H:%M} (местное время)\n\n"
+        f"☁️ {current['condition']['text']}\n\n"
+        f"🌡 Температура: {current['temp_c']} °C\n"
+        f"🤗 Ощущается как: {current['feelslike_c']} °C\n"
+        f"💧 Влажность: {current['humidity']}%\n"
+        f"💨 Ветер: {current['wind_kph']} км/ч"
     )
 
 
@@ -114,13 +118,15 @@ def _get_forecast(city: str, _cache_bucket: int) -> str:
     data = request_weather_api("forecast", city)
     location = location_display_name(city, data["location"]["name"])
     forecast_days = data["forecast"]["forecastday"]
-    lines = [f"Прогноз на 3 дня для {location}:"]
+    lines = [f"📅 Прогноз на 3 дня · {location}"]
     for forecast_day in forecast_days:
         day = forecast_day["day"]
+        date = datetime.strptime(forecast_day["date"], "%Y-%m-%d").strftime("%d.%m.%Y")
         lines.append(
-            f"{forecast_day['date']}: {day['condition']['text']}, "
-            f"{day['mintemp_c']}–{day['maxtemp_c']}°C, "
-            f"осадки: {day['daily_chance_of_rain']}%"
+            f"\n📆 {date}\n"
+            f"  ☁️ {day['condition']['text']}\n"
+            f"  🌡 {day['mintemp_c']}–{day['maxtemp_c']} °C · "
+            f"💧 Осадки: {day['daily_chance_of_rain']}%"
         )
     return "\n".join(lines)
 
@@ -136,7 +142,7 @@ async def send_weather(message: Message, city: str) -> None:
             city,
         )
         result = weather_api_error_message(error, city)
-    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as error:
+    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         LOGGER.warning("Weather request failed (%s) for city %s", type(error).__name__, city)
         result = "Не удалось получить погоду. Попробуйте позже."
     await message.reply_text(result, reply_markup=main_keyboard())
@@ -153,7 +159,7 @@ async def send_forecast(message: Message, city: str) -> None:
             city,
         )
         result = weather_api_error_message(error, city, forecast=True)
-    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as error:
+    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         LOGGER.warning("Forecast request failed (%s) for city %s", type(error).__name__, city)
         result = "Не удалось получить прогноз. Попробуйте позже."
     await message.reply_text(result, reply_markup=main_keyboard())
