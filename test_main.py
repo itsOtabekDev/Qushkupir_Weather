@@ -1,14 +1,52 @@
-import asyncio
 import io
 import json
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import main
 
 
 class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
+    def test_main_uses_polling_outside_render(self) -> None:
+        builder = Mock()
+        application = Mock()
+        builder.token.return_value = builder
+        builder.build.return_value = application
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-placeholder"}, clear=True):
+            with patch("main.Application.builder", return_value=builder):
+                main.main()
+
+        application.run_polling.assert_called_once_with()
+        application.run_webhook.assert_not_called()
+
+    def test_main_uses_webhook_on_render(self) -> None:
+        builder = Mock()
+        application = Mock()
+        builder.token.return_value = builder
+        builder.build.return_value = application
+        webhook_secret = "a" * 64
+        env = {
+            "TELEGRAM_BOT_TOKEN": "test-placeholder",
+            "TELEGRAM_WEBHOOK_SECRET": webhook_secret,
+            "RENDER_EXTERNAL_URL": "https://qushkupir-weather-bot.onrender.com",
+            "PORT": "10000",
+        }
+
+        with patch.dict(os.environ, env, clear=True):
+            with patch("main.Application.builder", return_value=builder):
+                main.main()
+
+        application.run_webhook.assert_called_once_with(
+            listen="0.0.0.0",
+            port=10000,
+            url_path=webhook_secret,
+            webhook_url=f"{env['RENDER_EXTERNAL_URL']}/{webhook_secret}",
+            secret_token=webhook_secret,
+        )
+
     def test_keyboard_contains_all_requested_buttons(self) -> None:
         buttons = {
             button.text

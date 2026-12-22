@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -233,7 +234,25 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("weather", weather))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    app.run_polling()
+
+    render_url = os.environ.get("RENDER_EXTERNAL_URL")
+    if not render_url:
+        app.run_polling()
+        return
+
+    webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET")
+    if not webhook_secret or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", webhook_secret):
+        raise SystemExit(
+            "На Render задайте TELEGRAM_WEBHOOK_SECRET: 1–256 символов A–Z, a–z, 0–9, _ или -."
+        )
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=int(os.environ.get("PORT", "10000")),
+        url_path=webhook_secret,
+        webhook_url=f"{render_url.rstrip('/')}/{webhook_secret}",
+        secret_token=webhook_secret,
+    )
 
 
 if __name__ == "__main__":
