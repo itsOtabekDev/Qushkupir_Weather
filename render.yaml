@@ -10,5 +10,7 @@ services:
         value: 3.12.4
       - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: WEATHER_API_KEY
+        sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         sync: false

@@ -4,6 +4,7 @@ import os
 import unittest
 from types import SimpleNamespace
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, Mock, patch
 
 import main
@@ -11,9 +12,11 @@ import main
 
 class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        main.get_place.cache_clear()
         main._get_weather.cache_clear()
         main._get_forecast.cache_clear()
+        env_patcher = patch.dict(os.environ, {"WEATHER_API_KEY": "test-weather-key"})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
     def test_main_uses_polling_outside_render(self) -> None:
         builder = Mock()
@@ -21,7 +24,11 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
         builder.token.return_value = builder
         builder.build.return_value = application
 
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-placeholder"}, clear=True):
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_BOT_TOKEN": "test-placeholder", "WEATHER_API_KEY": "test-weather-key"},
+            clear=True,
+        ):
             with patch("main.Application.builder", return_value=builder):
                 main.main()
 
@@ -36,6 +43,7 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
         webhook_secret = "a" * 64
         env = {
             "TELEGRAM_BOT_TOKEN": "test-placeholder",
+            "WEATHER_API_KEY": "test-weather-key",
             "TELEGRAM_WEBHOOK_SECRET": webhook_secret,
             "RENDER_EXTERNAL_URL": "https://qushkupir-weather-bot.onrender.com",
             "PORT": "10000",
@@ -52,6 +60,11 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
             webhook_url=f"{env['RENDER_EXTERNAL_URL']}/{webhook_secret}",
             secret_token=webhook_secret,
         )
+
+    def test_main_requires_weather_api_key(self) -> None:
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-placeholder"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "WEATHER_API_KEY"):
+                main.main()
 
     def test_keyboard_contains_all_requested_buttons(self) -> None:
         buttons = {
@@ -119,45 +132,65 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_forecast_formats_three_days_using_mocked_responses(self) -> None:
-        place = {"results": [{"name": "Ташкент", "latitude": 41.3, "longitude": 69.2}]}
         forecast = {
-            "daily": {
-                "time": ["2026-12-22", "2026-12-23", "2026-12-24"],
-                "temperature_2m_min": [-1, 0, 1],
-                "temperature_2m_max": [4, 5, 6],
-                "weather_code": [0, 3, 61],
-                "precipitation_probability_max": [0, 10, 40],
-            }
+            "location": {"name": "Ташкент"},
+            "forecast": {
+                "forecastday": [
+                    {
+                        "date": "2026-12-22",
+                        "day": {
+                            "mintemp_c": -1,
+                            "maxtemp_c": 4,
+                            "daily_chance_of_rain": 0,
+                            "condition": {"text": "Ясно"},
+                        },
+                    },
+                    {
+                        "date": "2026-12-23",
+                        "day": {
+                            "mintemp_c": 0,
+                            "maxtemp_c": 5,
+                            "daily_chance_of_rain": 10,
+                            "condition": {"text": "Облачно"},
+                        },
+                    },
+                    {
+                        "date": "2026-12-24",
+                        "day": {
+                            "mintemp_c": 1,
+                            "maxtemp_c": 6,
+                            "daily_chance_of_rain": 40,
+                            "condition": {"text": "Небольшой дождь"},
+                        },
+                    },
+                ]
+            },
         }
-        responses = [
-            io.BytesIO(json.dumps(place).encode("utf-8")),
-            io.BytesIO(json.dumps(forecast).encode("utf-8")),
-        ]
-        with patch("main.urlopen", side_effect=responses) as open_url:
+        response = io.BytesIO(json.dumps(forecast).encode("utf-8"))
+        with patch("main.urlopen", return_value=response) as open_url:
             result = main.get_forecast("Ташкент")
 
         self.assertIn("Прогноз на 3 дня для Ташкент", result)
         self.assertIn("2026-12-24: Небольшой дождь, 1–6°C, осадки: 40%", result)
-        self.assertIn("forecast_days=3", open_url.call_args_list[1].args[0])
+        params = parse_qs(urlparse(open_url.call_args.args[0]).query)
+        self.assertEqual(params["days"], ["3"])
+        self.assertEqual(params["q"], ["Ташкент"])
+        self.assertEqual(params["key"], ["test-weather-key"])
 
     def test_qoshkopir_names_use_its_known_coordinates(self) -> None:
         for city in ("Кушкупир", "Qushkupir", "Qoʻshkoʻpir", "Ургенч, район Кушкупир"):
-            with self.subTest(city=city), patch("main.urlopen") as open_url:
-                place = main.get_place(city)
-
-            self.assertEqual(place["name"], "Кушкупир")
-            self.assertAlmostEqual(place["latitude"], 41.533715)
-            self.assertAlmostEqual(place["longitude"], 60.351907)
-            open_url.assert_not_called()
+            with self.subTest(city=city):
+                self.assertEqual(main.location_query(city), "41.533715,60.351907")
 
     def test_weather_for_qoshkopir_uses_its_coordinates(self) -> None:
         current = {
+            "location": {"name": "Qoshkopir"},
             "current": {
-                "temperature_2m": 10,
-                "relative_humidity_2m": 60,
-                "apparent_temperature": 9,
-                "wind_speed_10m": 5,
-                "weather_code": 0,
+                "temp_c": 10,
+                "humidity": 60,
+                "feelslike_c": 9,
+                "wind_kph": 5,
+                "condition": {"text": "Ясно"},
             }
         }
         response = io.BytesIO(json.dumps(current).encode("utf-8"))
@@ -165,17 +198,19 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
             result = main.get_weather("Ургенч, район Кушкупир")
 
         self.assertIn("Погода в Кушкупир", result)
-        self.assertIn("41.533715", open_url.call_args.args[0])
-        self.assertIn("60.351907", open_url.call_args.args[0])
+        params = parse_qs(urlparse(open_url.call_args.args[0]).query)
+        self.assertEqual(params["q"], ["41.533715,60.351907"])
+        self.assertEqual(params["key"], ["test-weather-key"])
 
     def test_weather_is_cached_for_ten_minutes(self) -> None:
         current = {
+            "location": {"name": "Кушкупир"},
             "current": {
-                "temperature_2m": 10,
-                "relative_humidity_2m": 60,
-                "apparent_temperature": 9,
-                "wind_speed_10m": 5,
-                "weather_code": 0,
+                "temp_c": 10,
+                "humidity": 60,
+                "feelslike_c": 9,
+                "wind_kph": 5,
+                "condition": {"text": "Ясно"},
             }
         }
         response = io.BytesIO(json.dumps(current).encode("utf-8"))
@@ -187,13 +222,26 @@ class WeatherBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         open_url.assert_called_once()
 
+    def test_weatherapi_location_error_is_read_from_error_body(self) -> None:
+        body = io.BytesIO(json.dumps({"error": {"code": 1006}}).encode("utf-8"))
+        error = HTTPError("https://api.weatherapi.com", 400, "Bad Request", {}, body)
+        with patch("main.urlopen", side_effect=error):
+            with self.assertRaises(main.WeatherAPIError) as raised:
+                main.get_weather("Несуществующий город")
+
+        self.assertEqual(raised.exception.api_code, 1006)
+        self.assertIn(
+            "Не нашёл город",
+            main.weather_api_error_message(raised.exception, "Несуществующий город"),
+        )
+
     async def test_rate_limit_returns_a_friendly_message(self) -> None:
         for send_result in (main.send_weather, main.send_forecast):
             message = SimpleNamespace(reply_text=AsyncMock())
-            error = HTTPError("https://api.open-meteo.com", 429, "Too Many Requests", {}, None)
+            error = main.WeatherAPIError(403, 2007)
             with patch("main.asyncio.to_thread", new=AsyncMock(side_effect=error)):
                 await send_result(message, "Кушкупир")
-            self.assertIn("ограничил запросы", message.reply_text.await_args.args[0])
+            self.assertIn("лимит WeatherAPI", message.reply_text.await_args.args[0])
 
 
 if __name__ == "__main__":

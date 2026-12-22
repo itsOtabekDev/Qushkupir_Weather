@@ -5,7 +5,6 @@ import os
 import re
 import time
 from functools import lru_cache
-from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -23,22 +22,11 @@ REFRESH_BUTTON = "Обновить погоду"
 FORECAST_BUTTON = "Прогноз на 3 дня"
 HELP_BUTTON = "Помощь / меню"
 
-WEATHER = {
-    0: "Ясно",
-    1: "Преимущественно ясно",
-    2: "Переменная облачность",
-    3: "Облачно",
-    45: "Туман",
-    48: "Изморозь",
-    51: "Небольшая морось",
-    61: "Небольшой дождь",
-    63: "Умеренный дождь",
-    65: "Сильный дождь",
-    71: "Небольшой снег",
-    73: "Умеренный снег",
-    75: "Сильный снег",
-    95: "Гроза",
-}
+
+class WeatherAPIError(Exception):
+    def __init__(self, http_status: int | None, api_code: int | None) -> None:
+        self.http_status = http_status
+        self.api_code = api_code
 
 
 def main_keyboard() -> ReplyKeyboardMarkup:
@@ -53,30 +41,49 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-@lru_cache(maxsize=128)
-def get_place(city: str) -> dict[str, Any] | None:
+def location_query(city: str) -> str:
     normalized_city = city.casefold()
     for apostrophe in ("'", "ʻ", "ʼ", "’"):
         normalized_city = normalized_city.replace(apostrophe, "")
     normalized_city = "".join(character for character in normalized_city if character.isalnum())
     qoshkopir_aliases = ("кушкупир", "қўшкўпир", "qoshkopir", "qushkupir", "kushkupir")
     if any(alias in normalized_city for alias in qoshkopir_aliases):
-        # Open-Meteo does not index Qoshkopir; use its OpenStreetMap town-center coordinates.
-        return {
-            "name": "Кушкупир",
-            "latitude": 41.533715,
-            "longitude": 60.351907,
-        }
+        return "41.533715,60.351907"
+    return city.strip()
 
-    geo_url = "https://geocoding-api.open-meteo.com/v1/search?" + urlencode({
-        "name": city,
-        "count": 1,
-        "language": "ru",
-        "format": "json",
-    })
-    with urlopen(geo_url, timeout=10) as response:
-        places = json.load(response).get("results", [])
-    return places[0] if places else None
+
+def location_display_name(city: str, api_name: str) -> str:
+    if location_query(city) == "41.533715,60.351907":
+        return "Кушкупир"
+    return api_name
+
+
+def request_weather_api(endpoint: str, city: str) -> dict:
+    key = os.environ.get("WEATHER_API_KEY")
+    if not key:
+        raise WeatherAPIError(None, 1002)
+
+    query_parameters = {
+        "key": key,
+        "q": location_query(city),
+        "lang": "ru",
+    }
+    if endpoint == "forecast":
+        query_parameters["days"] = "3"
+    url = f"https://api.weatherapi.com/v1/{endpoint}.json?{urlencode(query_parameters)}"
+    try:
+        with urlopen(url, timeout=10) as response:
+            data = json.load(response)
+    except HTTPError as error:
+        try:
+            error_data = json.loads(error.read().decode("utf-8")).get("error", {})
+            api_code = error_data.get("code")
+        except (AttributeError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+            api_code = None
+        raise WeatherAPIError(error.code, api_code) from None
+    if "error" in data:
+        raise WeatherAPIError(None, data["error"].get("code"))
+    return data
 
 
 def get_weather(city: str) -> str:
@@ -85,27 +92,16 @@ def get_weather(city: str) -> str:
 
 @lru_cache(maxsize=128)
 def _get_weather(city: str, _cache_bucket: int) -> str:
-    place = get_place(city)
-    if not place:
-        return f"Не нашёл город «{city}». Проверьте название."
-
-    weather_url = "https://api.open-meteo.com/v1/forecast?" + urlencode({
-        "latitude": place["latitude"],
-        "longitude": place["longitude"],
-        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,weather_code",
-        "timezone": "auto",
-    })
-    with urlopen(weather_url, timeout=10) as response:
-        current = json.load(response)["current"]
-
-    description = WEATHER.get(current["weather_code"], "Погодные условия")
+    data = request_weather_api("current", city)
+    location = location_display_name(city, data["location"]["name"])
+    current = data["current"]
     return (
-        f"Погода в {place['name']}:\n"
-        f"{description}\n"
-        f"Температура: {current['temperature_2m']}°C "
-        f"(ощущается как {current['apparent_temperature']}°C)\n"
-        f"Влажность: {current['relative_humidity_2m']}%\n"
-        f"Ветер: {current['wind_speed_10m']} км/ч"
+        f"Погода в {location}:\n"
+        f"{current['condition']['text']}\n"
+        f"Температура: {current['temp_c']}°C "
+        f"(ощущается как {current['feelslike_c']}°C)\n"
+        f"Влажность: {current['humidity']}%\n"
+        f"Ветер: {current['wind_kph']} км/ч"
     )
 
 
@@ -115,47 +111,33 @@ def get_forecast(city: str) -> str:
 
 @lru_cache(maxsize=128)
 def _get_forecast(city: str, _cache_bucket: int) -> str:
-    place = get_place(city)
-    if not place:
-        return f"Не нашёл город «{city}». Проверьте название."
-
-    forecast_url = "https://api.open-meteo.com/v1/forecast?" + urlencode({
-        "latitude": place["latitude"],
-        "longitude": place["longitude"],
-        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-        "forecast_days": 3,
-        "timezone": "auto",
-    })
-    with urlopen(forecast_url, timeout=10) as response:
-        daily = json.load(response)["daily"]
-
-    lines = [f"Прогноз на 3 дня для {place['name']}:"]
-    precipitation = daily.get("precipitation_probability_max", [None] * len(daily["time"]))
-    for day, low, high, code, rain_chance in zip(
-        daily["time"],
-        daily["temperature_2m_min"],
-        daily["temperature_2m_max"],
-        daily["weather_code"],
-        precipitation,
-    ):
-        description = WEATHER.get(code, "Погодные условия")
-        rain_text = f", осадки: {rain_chance}%" if rain_chance is not None else ""
-        lines.append(f"{day}: {description}, {low}–{high}°C{rain_text}")
+    data = request_weather_api("forecast", city)
+    location = location_display_name(city, data["location"]["name"])
+    forecast_days = data["forecast"]["forecastday"]
+    lines = [f"Прогноз на 3 дня для {location}:"]
+    for forecast_day in forecast_days:
+        day = forecast_day["day"]
+        lines.append(
+            f"{forecast_day['date']}: {day['condition']['text']}, "
+            f"{day['mintemp_c']}–{day['maxtemp_c']}°C, "
+            f"осадки: {day['daily_chance_of_rain']}%"
+        )
     return "\n".join(lines)
 
 
 async def send_weather(message: Message, city: str) -> None:
     try:
         result = await asyncio.to_thread(get_weather, city)
-    except HTTPError as error:
-        if error.code == 429:
-            LOGGER.warning("Weather API rate limit reached for city %s", city)
-            result = "Сервис погоды временно ограничил запросы. Подождите немного и попробуйте снова."
-        else:
-            LOGGER.exception("Не удалось получить погоду для города %s", city)
-            result = "Не удалось получить погоду. Попробуйте позже."
-    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError):
-        LOGGER.exception("Не удалось получить погоду для города %s", city)
+    except WeatherAPIError as error:
+        LOGGER.warning(
+            "WeatherAPI error status=%s code=%s city=%s",
+            error.http_status,
+            error.api_code,
+            city,
+        )
+        result = weather_api_error_message(error, city)
+    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as error:
+        LOGGER.warning("Weather request failed (%s) for city %s", type(error).__name__, city)
         result = "Не удалось получить погоду. Попробуйте позже."
     await message.reply_text(result, reply_markup=main_keyboard())
 
@@ -163,17 +145,30 @@ async def send_weather(message: Message, city: str) -> None:
 async def send_forecast(message: Message, city: str) -> None:
     try:
         result = await asyncio.to_thread(get_forecast, city)
-    except HTTPError as error:
-        if error.code == 429:
-            LOGGER.warning("Weather API rate limit reached for city %s", city)
-            result = "Сервис погоды временно ограничил запросы. Подождите немного и попробуйте снова."
-        else:
-            LOGGER.exception("Не удалось получить прогноз для города %s", city)
-            result = "Не удалось получить прогноз. Попробуйте позже."
-    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError):
-        LOGGER.exception("Не удалось получить прогноз для города %s", city)
+    except WeatherAPIError as error:
+        LOGGER.warning(
+            "WeatherAPI error status=%s code=%s city=%s",
+            error.http_status,
+            error.api_code,
+            city,
+        )
+        result = weather_api_error_message(error, city, forecast=True)
+    except (URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as error:
+        LOGGER.warning("Forecast request failed (%s) for city %s", type(error).__name__, city)
         result = "Не удалось получить прогноз. Попробуйте позже."
     await message.reply_text(result, reply_markup=main_keyboard())
+
+
+def weather_api_error_message(error: WeatherAPIError, city: str, forecast: bool = False) -> str:
+    if error.api_code == 1006:
+        return f"Не нашёл город «{city}». Проверьте название."
+    if error.http_status == 429 or error.api_code == 2007:
+        return "Бесплатный лимит WeatherAPI исчерпан. Попробуйте позже."
+    if error.api_code in (1002, 2006, 2008):
+        return "Проверьте, что в настройках задан действующий WEATHER_API_KEY."
+    if forecast:
+        return "Не удалось получить прогноз. Попробуйте позже."
+    return "Не удалось получить погоду. Попробуйте позже."
 
 
 def help_text() -> str:
@@ -256,6 +251,8 @@ def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit("Переменная окружения TELEGRAM_BOT_TOKEN не задана.")
+    if not os.environ.get("WEATHER_API_KEY"):
+        raise SystemExit("Переменная окружения WEATHER_API_KEY не задана.")
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
